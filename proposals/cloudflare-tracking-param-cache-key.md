@@ -46,9 +46,13 @@ export default {
 },
 ```
 
-- The default entrypoint runs on every request. For `GET` and `HEAD` it removes known tracking parameters from the URL and forwards the request to `EmDashSite` through `ctx.exports`. `EmDashSite` runs the existing EmDash fetch handler and is the only cached entrypoint.
-- The removed set is fixed: `utm_*`, `fbclid`, `gclid`, `gbraid`, `wbraid`, `dclid`, `msclkid`, `mc_cid`, `mc_eid`, `_ga`, `_gl`, `igshid`, `ttclid`, `twclid`, `li_fat_id` and `yclid`, matched case-insensitively by name. Other parameters keep their order and values, so `?cursor=` still gets its own entry.
-- Page code sees the stripped URL, so `Astro.url` never contains tracking parameters and cached HTML can't contain a visitor's click ID. The browser keeps the full URL, so client-side analytics still read the parameters.
+- The default entrypoint runs on every request. For `GET` and `HEAD` it removes configured tracking parameters from the URL and forwards the request to `EmDashSite` through `ctx.exports`. `EmDashSite` runs the existing EmDash fetch handler and is the only cached entrypoint.
+- By default, `createTrackingGateway()` strips `DEFAULT_TRACKING_PARAMS`: `utm_*`, `fbclid`, `gclid`, `gbraid`, `wbraid`, `dclid`, `msclkid`, `mc_cid`, `mc_eid`, `_ga`, `_gl`, `igshid`, `ttclid`, `twclid`, `li_fat_id` and `yclid`, matched case-insensitively by name.
+- A site can customize the list through `createTrackingGateway(options?)`:
+  - `params`: replace the default list with an explicit set of parameter names and trailing-`*` prefixes (for example `createTrackingGateway({ params: [...DEFAULT_TRACKING_PARAMS, "ref", "pk_*"] })` to extend the default, or a custom array to narrow it).
+  - `preserve`: parameter names or trailing-`*` prefixes to keep even if they match `params` (for example `preserve: ["utm_campaign"]` when a site uses one UTM value server-side).
+  - Matching is case-insensitive. Entries ending with `*` match by prefix (such as `utm_*`); all other entries match exact parameter names. Non-matching parameters keep their order and values, so `?cursor=` still gets its own entry.
+- Page code sees the stripped URL, so `Astro.url` never contains stripped tracking parameters and cached HTML can't contain a visitor's click ID. The browser keeps the full URL, so client-side analytics still read the parameters.
 - Purges and invalidations reach `EmDashSite`'s cache. Request handlers already run inside it. The `scheduled()` sweep runs in the default entrypoint, so with the gateway enabled `createScheduledHandler()` calls an `EmDashSite` RPC method that runs the whole sweep there, including plugin cron and its purges.
 - Without the gateway nothing changes: the default export stays the cached entrypoint.
 
@@ -71,35 +75,43 @@ Scheduled publishing was checked on the same Worker with a one-minute Cron Trigg
 
 ## Goals
 
-- Requests that differ from a cached URL only by known tracking parameters are served from the same cache entry.
-- No visitor's tracking parameters appear in server-rendered output.
+- Requests that differ from a cached URL only by configured tracking parameters are served from the same cache entry.
+- Provide a sensible default list covering common ad, social and email platforms, while letting sites add, replace or preserve specific parameters.
+- No visitor's stripped tracking parameters appear in server-rendered output.
 - Every purge and invalidation EmDash issues today, including scheduled publishing, still reaches the cached pages.
 - Sites that don't opt in see no change in behavior, cost or latency.
 
 ## Non-goals
 
 - Enabling the gateway by default. It doubles billed requests for every page view and raises tail latency for all visitors, which only pays off on sites with a large share of tracked traffic.
-- A configurable parameter list. The fixed list covers the common ad and email platforms; a site that needs more can write its own gateway with the same pattern.
+- Arbitrary regular expressions or value-based rules for query parameters; exact names and trailing-`*` prefixes keep matching predictable and fast on every request.
 - Normalizing parameter order or other query parameters, or changing caching on Node.
-- Server-side attribution. Sites that read tracking parameters in server code should not enable the gateway.
+- Server-side attribution for stripped parameters. Sites that read a tracking parameter in server code should either list it in `preserve` or leave the gateway off.
 
 ## Interfaces and compatibility
 
-- New exports from `@emdash-cms/cloudflare/worker`: `createTrackingGateway()` and the `EmDashSite` entrypoint class. The existing default handler, `createScheduledHandler()` and the room classes behave as today when the gateway isn't used.
-- Enabling the gateway is a manual change to the site's Worker entry and Wrangler `exports`. The `ctx.exports` loopback needs a compatibility date of 2025-11-17 or later, or the `enable_ctx_exports` flag.
+- New exports from `@emdash-cms/cloudflare/worker`:
+  - `DEFAULT_TRACKING_PARAMS: readonly string[]`: the default tracking parameter names and trailing-`*` prefixes.
+  - `TrackingGatewayOptions`: `{ params?: readonly string[]; preserve?: readonly string[] }`.
+  - `createTrackingGateway(options?: TrackingGatewayOptions)`: creates the gateway `fetch` handler.
+  - `EmDashSite`: the cached `WorkerEntrypoint` class.
+- The existing default handler, `createScheduledHandler()` and the room classes behave as today when the gateway isn't used.
+- Enabling the gateway is a manual change to the site's Worker entry and Cloudflare Worker `exports` configuration. The `ctx.exports` loopback needs a compatibility date of 2025-11-17 or later, or the `enable_ctx_exports` flag.
 - No stored data or EmDash configuration changes. The route-caching guide documents the option, its billing effect and when it pays off.
 
 ## Errors and edge cases
 
 - Workers Cache purges only reach the entrypoint that issues them. A purge from the default entrypoint leaves stale pages in `EmDashSite`'s cache (seen in the prototype for scheduled publishing), so every purge path must run inside `EmDashSite`. A site that enables the gateway but keeps a hand-written `scheduled()` that purges in the default entrypoint gets this failure silently; the docs call it out.
 - Every request, including cache hits, is billed twice (gateway and loopback). The gateway adds about 2 to 3 ms at p50; in the prototype about 2% of hits took more than 100 ms because the uncached gateway runs on every request.
+- Invalid entries in `params` or `preserve` (empty strings, whitespace-only values, bare `"*"` that would strip every query parameter, or `*` anywhere other than the trailing position) throw synchronously when `createTrackingGateway()` is called, so misconfiguration fails at startup instead of silently dropping functional query parameters.
+- `preserve` takes precedence over `params`, so a site can keep one parameter inside a prefix match (for example `preserve: ["utm_campaign"]` while `utm_*` stays stripped). Passing `params: []` strips nothing and forwards requests unchanged.
 - Other methods such as `POST` pass through with their query intact. Authenticated and preview requests keep bypassing the cache; the gateway forwards headers and cookies unchanged.
-- Server code that reads tracking parameters, such as a plugin that stores `utm_source` with a form submission made by `GET`, no longer sees them. This is one reason the option is off by default.
-- Canonical and redirect URLs built from `Astro.url` lose tracking parameters. The docs mention this.
+- Server code that reads stripped tracking parameters, such as a plugin that stores `utm_source` with a form submission made by `GET`, no longer sees them unless those parameters are listed in `preserve`. This is one reason the option is off by default.
+- Canonical and redirect URLs built from `Astro.url` lose stripped tracking parameters. The docs mention this.
 
 ## Verification
 
-- Workerd tests for the gateway: tracking parameters are removed, other parameters and their order are kept, matching is case-insensitive, other methods are unchanged, and the forwarded request keeps method, headers and body.
+- Workerd tests for the gateway: default tracking parameters are removed, other parameters and their order are kept, matching is case-insensitive, custom `params` (exact names and trailing-`*` prefixes) and `preserve` overrides work as specified, invalid patterns throw at setup time, other methods are unchanged, and the forwarded request keeps method, headers and body.
 - A test that the page sees the stripped URL, so a click ID can't reach rendered HTML.
 - A test that, with the gateway enabled, the scheduled-publishing purge runs in `EmDashSite` and invalidates its entries, and that it behaves as today without the gateway.
 - Manual check on a deployed Worker: a tracked URL is a `HIT` after the clean URL was cached, and after both an admin publish and a scheduled publish the clean and tracked URLs show the new content.
