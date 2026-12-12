@@ -2,4 +2,4 @@
 "create-emdash": patch
 ---
 
-Updates Cloudflare template scaffolding to toggle canonical `LOADER: bindings.workerLoader()` lines in `cloudflare.config.ts` when present, falling back to `wrangler.jsonc` for older templates. Warns if a `cloudflare.config.ts` file does not contain a canonical `LOADER` declaration that can be enabled or disabled automatically.
+Fixes the sandboxed plugins choice in `create-emdash` for Cloudflare templates that use `cloudflare.config.ts`. The choice now enables or comments out `LOADER: bindings.workerLoader()` under `worker.env`; templates without `cloudflare.config.ts` still get `worker_loaders` in `wrangler.jsonc`. If `cloudflare.config.ts` has no single-line `LOADER: bindings.workerLoader()` entry, `create-emdash` leaves the file unchanged and prints a warning asking you to add or remove the binding by hand.
