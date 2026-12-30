@@ -45,6 +45,7 @@ import {
 	FOLDED_BYLINE_FIELDS_VERSION,
 	FOLDED_TERMS,
 	loadPublishedDates,
+	normalizeListSelection,
 	type WhereRange,
 	type WhereValue,
 } from "./loader.js";
@@ -264,7 +265,47 @@ export interface OffsetCollectionFilter extends CollectionFilterBase {
  * `cursor` and `offset` is a compile-time error, since they are mutually
  * exclusive ways to express "the next page" (cursor wins at runtime).
  */
-export type CollectionFilter = CursorCollectionFilter | OffsetCollectionFilter;
+export type CollectionFilter<S extends readonly string[] | undefined = undefined> = (
+	| CursorCollectionFilter
+	| OffsetCollectionFilter
+) &
+	(S extends undefined ? { select?: never } : { select: S });
+
+type ListFilter = (CursorCollectionFilter | OffsetCollectionFilter) & {
+	select?: readonly string[];
+};
+type ListMetadata =
+	| "id"
+	| "slug"
+	| "status"
+	| "authorId"
+	| "primaryBylineId"
+	| "createdAt"
+	| "updatedAt"
+	| "publishedAt"
+	| "scheduledAt"
+	| "locale"
+	| "translationGroup"
+	| "bylines"
+	| "byline"
+	| "terms";
+// A key is guaranteed only when a tuple position always selects it.
+type AlwaysSelected<S extends readonly string[], K extends string> = S extends readonly [
+	infer Head,
+	...infer Rest extends string[],
+]
+	? [Head] extends [K]
+		? true
+		: AlwaysSelected<Rest, K>
+	: false;
+type SelectedListData<D, S extends readonly string[]> = Pick<
+	D,
+	Extract<
+		ListMetadata | { [K in S[number]]: AlwaysSelected<S, K> extends true ? K : never }[S[number]],
+		keyof D
+	>
+> &
+	Partial<Pick<D, Extract<S[number], keyof D>>>;
 
 export interface ContentEntry<T = Record<string, unknown>, R = ReferencePages> {
 	id: string;
@@ -559,14 +600,39 @@ function canExposeRevisionMetadata(
  * }
  * // posts[0].data.title is typed (if emdash-env.d.ts exists)
  *
+ * // Select stored field slugs. Metadata, bylines and terms remain available.
+ * const { entries: headlines } = await getEmDashCollection("posts", { select: ["title"] });
+ *
  * // With filters
  * const { entries: drafts } = await getEmDashCollection("posts", { status: "draft" });
  * ```
  */
-export async function getEmDashCollection<T extends string, D = InferCollectionData<T>>(
+export function getEmDashCollection<
+	T extends string,
+	const S extends readonly (keyof InferCollectionData<T> & string)[],
+>(
+	type: T,
+	filter: (CursorCollectionFilter | OffsetCollectionFilter) & { select: S },
+): Promise<CollectionResult<SelectedListData<InferCollectionData<T>, S>>>;
+export function getEmDashCollection<T extends string, D = InferCollectionData<T>>(
 	type: T,
 	filter?: CollectionFilter,
+): Promise<CollectionResult<D>>;
+export async function getEmDashCollection<T extends string, D = InferCollectionData<T>>(
+	type: T,
+	filter?: ListFilter,
 ): Promise<CollectionResult<D>> {
+	if (filter?.select !== undefined) {
+		try {
+			filter = { ...filter, select: normalizeListSelection(filter.select) };
+		} catch (error) {
+			return {
+				entries: [],
+				cacheHint: {},
+				error: error instanceof Error ? error : new Error("Invalid field selection"),
+			};
+		}
+	}
 	// Cache per (type, filter) within a single request. Edit mode and
 	// preview are request-scoped and stable, so they don't need to be
 	// part of the key. Widgets and layouts frequently request the same
@@ -620,7 +686,7 @@ interface CachedCollectionValue {
  */
 async function loadCollectionCached<T extends string, D = InferCollectionData<T>>(
 	type: T,
-	filter?: CollectionFilter,
+	filter?: ListFilter,
 ): Promise<CollectionResult<D>> {
 	const snapshot = await cachedQuery<ContentSnapshot<CachedCollectionValue>>({
 		namespace: contentNamespaces(type),
@@ -669,13 +735,13 @@ const BUCKET_LIMIT_THRESHOLD = 10;
 
 interface BucketedFilter {
 	/** Filter to pass to the loader (with limit possibly raised). */
-	fetchFilter: CollectionFilter | undefined;
+	fetchFilter: ListFilter | undefined;
 	/** Original limit; defined only when bucketing was applied. */
 	requestedLimit: number | undefined;
 }
 
 /** @internal exported for unit tests; not part of the public API. */
-export function bucketFilter(filter: CollectionFilter | undefined): BucketedFilter {
+export function bucketFilter(filter: ListFilter | undefined): BucketedFilter {
 	const limit = filter?.limit;
 	if (
 		limit === undefined ||
@@ -777,7 +843,7 @@ function encodeEntryCursor<D>(
  * (order there is irrelevant), while preserving `orderBy` key order
  * because that's the sort priority.
  */
-function collectionCacheKey(type: string, filter?: CollectionFilter): string {
+function collectionCacheKey(type: string, filter?: ListFilter): string {
 	if (!filter) return `collection:${type}:`;
 	const parts = [
 		filter.status ?? "",
@@ -788,6 +854,8 @@ function collectionCacheKey(type: string, filter?: CollectionFilter): string {
 		filter.orderBy ? JSON.stringify(filter.orderBy) : "",
 		filter.locale === undefined ? "" : resolveConfiguredLocale(filter.locale),
 	];
+	if (filter.select !== undefined)
+		return `selected:${JSON.stringify([type, filter.select, parts])}`;
 	return `collection:${type}:${parts.join("|")}`;
 }
 
@@ -938,7 +1006,7 @@ function effectiveLocaleKey(filter?: { locale?: string }): string {
 
 async function getEmDashCollectionUncached<T extends string, D = InferCollectionData<T>>(
 	type: T,
-	filter?: CollectionFilter,
+	filter?: ListFilter,
 ): Promise<CollectionResult<D>> {
 	// Dynamic import to avoid build-time issues
 	const { getLiveCollection } = await import("astro:content");
@@ -972,6 +1040,7 @@ async function getEmDashCollectionUncached<T extends string, D = InferCollection
 		where: filter?.where,
 		orderBy: filter?.orderBy,
 		locale: resolvedLocale,
+		...(filter?.select !== undefined ? { select: filter.select } : {}),
 		draftRevisions,
 	});
 

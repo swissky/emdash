@@ -36,6 +36,8 @@ import {
 import type { Database } from "./index.js";
 import { primeSeoPanel } from "./page/seo-panel.js";
 import { getRequestContext } from "./request-context.js";
+import { isValidSchemaSlug } from "./schema/slug.js";
+import { isStoragelessFieldRow, RESERVED_FIELD_SLUGS } from "./schema/types.js";
 import { setEntryTitleField } from "./seo/title-field.js";
 import { chunks, SQL_BATCH_SIZE } from "./utils/chunks.js";
 import {
@@ -298,7 +300,22 @@ function foldedSeoSelect(db: Kysely<any>, type: string, outer: string) {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- any Kysely instance
-function foldedBooleanFieldsSelect(db: Kysely<any>, type: string) {
+function foldedBooleanFieldsSelect(db: Kysely<any>, type: string, select?: readonly string[]) {
+	if (select?.length) {
+		// Check the registered storage in the same round trip. A migrated reference may still have an obsolete column.
+		const fields = isPostgres(db)
+			? sql`json_agg(json_build_array(f.slug, f.type, CASE WHEN f.type='reference' THEN f.validation END))`
+			: sql`json_group_array(json_array(f.slug, f.type, CASE WHEN f.type='reference' THEN f.validation END))`;
+		// SQLite counts json_each rows as reads. Field slugs cannot contain commas.
+		const requested = isPostgres(db)
+			? sql`f.slug IN (${jsonTextValues(db, select)})`
+			: sql`instr(${"," + select.join(",") + ","}, ',' || f.slug || ',') > 0`;
+		return sql`(
+			SELECT ${fields} FROM _emdash_fields AS f
+			INNER JOIN _emdash_collections AS c ON c.id = f.collection_id
+			WHERE c.slug = ${type} AND ${requested}
+		) AS ${sql.ref(BOOLEAN_FIELDS_FOLDED_COLUMN)}`;
+	}
 	const aggregate = isPostgres(db)
 		? sql`coalesce(json_agg(f.slug), '[]'::json)`
 		: sql`json_group_array(f.slug)`;
@@ -628,7 +645,7 @@ function mapRowToData(
 
 	for (const [key, value] of Object.entries(row)) {
 		// Include certain system columns (mapped to camelCase where needed)
-		if (key in INCLUDE_IN_DATA) {
+		if (Object.hasOwn(INCLUDE_IN_DATA, key)) {
 			// Convert date columns from ISO strings to Date objects
 			if (DATE_COLUMNS.has(key)) {
 				if (typeof value === "string") {
@@ -879,19 +896,43 @@ export async function loadEntriesByGroups(
 	return entries;
 }
 
-function parseFoldedBooleanFields(row: Record<string, unknown> | undefined): Set<string> {
+function parseFoldedBooleanFields(
+	row: Record<string, unknown> | undefined,
+	selected?: ReadonlySet<string>,
+): Set<string> {
 	const raw = row?.[BOOLEAN_FIELDS_FOLDED_COLUMN];
 	let values: unknown;
 	if (typeof raw === "string") {
 		try {
 			values = JSON.parse(raw);
 		} catch {
-			return new Set();
+			values = [];
 		}
 	} else {
 		values = raw;
 	}
 
+	if (row && selected?.size) {
+		const remaining = new Set(selected);
+		const booleans = new Set<string>();
+		for (const field of Array.isArray(values) ? values : []) {
+			if (!Array.isArray(field)) continue;
+			const [slug, type, validation]: unknown[] = field;
+			if (
+				typeof slug !== "string" ||
+				typeof type !== "string" ||
+				(validation !== null && typeof validation !== "string")
+			)
+				continue;
+			if (isStoragelessFieldRow({ type, validation }))
+				throw new Error(`Read relation field "${slug}" with getEmDashReferences()`);
+			remaining.delete(slug);
+			if (type === "boolean") booleans.add(slug);
+		}
+		if (remaining.size)
+			throw new Error(`Unknown selected field "${remaining.values().next().value}"`);
+		return booleans;
+	}
 	if (!Array.isArray(values)) return new Set();
 	return new Set(values.filter((value): value is string => typeof value === "string"));
 }
@@ -1397,6 +1438,36 @@ function buildPivotLimitOffset(
 	return sql``;
 }
 
+const D1_COLUMN_OFFSET = / at offset \d+(?=: SQLITE_ERROR$)/;
+const LIST_METADATA = new Set(["slug", ...Object.values(INCLUDE_IN_DATA)]);
+
+export function normalizeListSelection(fields: readonly string[]): string[] {
+	if (!Array.isArray(fields)) throw new TypeError("select must be an array of field slugs");
+	const selected = new Set<string>();
+	for (const field of fields) {
+		if (LIST_METADATA.has(field) || field === "bylines" || field === "byline" || field === "terms")
+			continue;
+		if (!isValidSchemaSlug(field) || RESERVED_FIELD_SLUGS.includes(field))
+			throw new Error("Invalid selected field");
+		selected.add(field);
+	}
+	return [...selected].toSorted();
+}
+
+function listColumns(fields: readonly string[] | undefined, sort: string, table: string) {
+	if (fields === undefined) return table === "r" ? sql`r.*` : sql`*`;
+	const columns = new Set(["slug", ...Object.keys(INCLUDE_IN_DATA), ...fields, sort]);
+	return sql.join(Array.from(columns, (column) => sql.ref(`${table}.${column}`)));
+}
+
+function projectListData(data: Record<string, unknown>, fields: ReadonlySet<string> | undefined) {
+	if (!fields) return;
+	// Revisions contain all fields. The sort column also travels with each SQL row for cursor encoding.
+	for (const key of Object.keys(data)) {
+		if (!LIST_METADATA.has(key) && !fields.has(key)) delete data[key];
+	}
+}
+
 /**
  * Options for {@link buildTaxonomyPivotQuery}.
  *
@@ -1445,6 +1516,7 @@ export interface TaxonomyPivotQueryOptions {
 	 * most of the collection.
 	 */
 	driveFromContent?: boolean;
+	select?: readonly string[];
 }
 
 /**
@@ -1484,6 +1556,7 @@ export function buildTaxonomyPivotQuery(
 	} = opts;
 
 	const primary = getPrimarySort(orderBy);
+	const columns = listColumns(opts.select, primary.field, "r");
 	const isIndexedSort = isIndexedPivotSort(orderBy);
 	const dir = primary.direction === "asc" ? sql`ASC` : sql`DESC`;
 
@@ -1555,7 +1628,7 @@ export function buildTaxonomyPivotQuery(
 		bylines: bylinesSelect,
 		bylinesExist: bylinesExistSelect,
 	} = foldedHydrationSelects(db, collection, "r");
-	const booleanFieldsSelect = foldedBooleanFieldsSelect(db, collection);
+	const booleanFieldsSelect = foldedBooleanFieldsSelect(db, collection, opts.select);
 
 	// Authoritative re-check on the joined `ec_*` row.
 	// Keep skewed deleted/status/locale statistics from overriding the ID seek.
@@ -1608,7 +1681,7 @@ export function buildTaxonomyPivotQuery(
 				ORDER BY sortval ${dir}, r.id ${dir}
 				${limitClause}
 			)
-			SELECT r.*, ${termsSelect}, ${bylinesSelect}, ${bylinesExistSelect}, ${booleanFieldsSelect}
+			SELECT ${columns}, ${termsSelect}, ${bylinesSelect}, ${bylinesExistSelect}, ${booleanFieldsSelect}
 			FROM picked JOIN ${sql.ref(tableName)} AS r ON r.id = picked.entry_id
 			WHERE ${deletedR} ${statusR} ${localeR}
 			ORDER BY picked.sortval ${dir}, picked.entry_id ${dir}
@@ -1632,7 +1705,7 @@ export function buildTaxonomyPivotQuery(
 				${residual}
 				${bylineCt}
 		)
-		SELECT r.*, ${termsSelect}, ${bylinesSelect}, ${bylinesExistSelect}, ${booleanFieldsSelect}
+		SELECT ${columns}, ${termsSelect}, ${bylinesSelect}, ${bylinesExistSelect}, ${booleanFieldsSelect}
 		FROM picked JOIN ${sql.ref(tableName)} AS r ON r.id = picked.entry_id
 		WHERE ${deletedR} ${statusR} ${localeR}
 			${cursorCond}
@@ -1737,7 +1810,10 @@ export type CollectionFilter = CursorCollectionFilter | OffsetCollectionFilter;
  */
 type DraftRevisionScope = "all" | { id: string };
 
-type LoaderCollectionFilter = CollectionFilter & { draftRevisions?: DraftRevisionScope };
+type LoaderCollectionFilter = CollectionFilter & {
+	draftRevisions?: DraftRevisionScope;
+	select?: readonly string[];
+};
 
 /**
  * Filter for loadEntry - type and id are required
@@ -1840,6 +1916,7 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 		 */
 		async loadCollection({ filter }) {
 			const callerColumns = new Set<string>();
+			let selected: ReadonlySet<string> | undefined;
 			try {
 				// Get DB instance (initializes on first use)
 				const db = await getDb();
@@ -1864,6 +1941,9 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 				const where = filter?.where;
 				const orderBy = filter?.orderBy;
 				const locale = filter?.locale;
+				const select =
+					filter?.select === undefined ? undefined : normalizeListSelection(filter.select);
+				selected = select && new Set(select);
 
 				// Cursor pagination: over-fetch by 1 to detect next page
 				const fetchLimit = limit ? limit + 1 : undefined;
@@ -2012,6 +2092,7 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 					}
 
 					result = await buildTaxonomyPivotQuery({
+						select,
 						db,
 						collection: type,
 						tableName,
@@ -2037,7 +2118,7 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 					// there. EXISTS matches "credited at least once"
 					// without duplicating rows, needs no DISTINCT, and works on
 					// both SQLite and Postgres. The base query stays a single-
-					// table `SELECT *`, so all field/status/locale/cursor/order
+					// table query, so all field/status/locale/cursor/order
 					// conditions reference unprefixed columns as before.
 					const orderByClause = buildOrderByClause(orderBy);
 					// A caller naming its entries by id wants a primary-key seek,
@@ -2078,7 +2159,7 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 						bylines: bylinesSelect,
 						bylinesExist: bylinesExistSelect,
 					} = foldedHydrationSelects(db, type, tableName);
-					const booleanFieldsSelect = foldedBooleanFieldsSelect(db, type);
+					const booleanFieldsSelect = foldedBooleanFieldsSelect(db, type, select);
 
 					// LIMIT/OFFSET clause. SQLite only accepts OFFSET when a
 					// LIMIT is present, so a bare offset uses `LIMIT -1`
@@ -2094,7 +2175,7 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 							: sql`LIMIT -1 OFFSET ${offset}`;
 					}
 					result = await sql<Record<string, unknown>>`
-						SELECT *, ${termsSelect}, ${bylinesSelect}, ${bylinesExistSelect}, ${booleanFieldsSelect} FROM ${sql.ref(tableName)}
+						SELECT ${listColumns(select, getPrimarySort(orderBy).field, tableName)}, ${termsSelect}, ${bylinesSelect}, ${bylinesExistSelect}, ${booleanFieldsSelect} FROM ${sql.ref(tableName)}
 						WHERE ${pin}deleted_at IS NULL
 						AND ${statusCondition}
 						${localeFilter}
@@ -2117,17 +2198,19 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 					: primary.field;
 
 				// Map rows to entries
-				const booleanFields = parseFoldedBooleanFields(rows[0]);
+				const booleanFields = parseFoldedBooleanFields(rows[0], selected);
 				const drafts = await loadDraftRevisions(db, rows, filter?.draftRevisions);
 				const entries = rows.map((row) => {
 					const draft = drafts.get(rowStr(row, "id"));
 					if (draft) {
 						const revEntry = revisionEntry(row, draft, booleanFields, sortColumn);
+						projectListData(revEntry.data, selected);
 						stashFolded(revEntry.data, row);
 						return revEntry;
 					}
 					const id = entryIdForRow(row);
 					const data = mapRowToData(row, booleanFields, sortColumn);
+					projectListData(data, selected);
 					stashFolded(data, row);
 					return {
 						id,
@@ -2162,6 +2245,24 @@ export function emdashLoader(): LiveLoader<EntryData, EntryFilter, LoaderCollect
 					return { entries: [] };
 				}
 				const missingColumn = getMissingColumnIdentifier(error);
+				const selectedColumn =
+					selected &&
+					(missingColumn ?? getMissingColumnIdentifier(message.replace(D1_COLUMN_OFFSET, "")));
+				if (selectedColumn && selected) {
+					const field = selectedColumn.split(".").at(-1)!;
+					if (
+						selected.has(field) &&
+						(selectedColumn === field ||
+							selectedColumn === `ec_${filter?.type}.${field}` ||
+							selectedColumn === `r.${field}`)
+					) {
+						const missing = new Error(
+							`No stored column for "${field}". For relation-backed fields, use getEmDashReferences().`,
+						);
+						missing.name = "MissingSelectedFieldError";
+						return { error: missing };
+					}
+				}
 				if (missingColumn && callerColumns.has(missingColumn)) {
 					console.warn(`[emdash] where filter: ${message}`);
 					return { entries: [] };

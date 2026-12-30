@@ -7,6 +7,7 @@
  * "this author's posts" would otherwise render "no posts" forever.
  */
 
+import { sql } from "kysely";
 import { afterEach, beforeEach, expect, it } from "vitest";
 
 import { RelationRepository } from "../../../src/database/repositories/relation.js";
@@ -64,6 +65,13 @@ describeEachDialect("collection filters on a reference field", (dialect) => {
 		);
 	}
 
+	it("reports a reference without a stored column and points to the reference API", async () => {
+		const result = await load({ type: "posts", locale: "en", select: ["author"] });
+		expect(result.error?.name).toBe("MissingSelectedFieldError");
+		expect(result.error?.message).toContain("author");
+		expect(result.error?.message).toContain("getEmDashReferences");
+		expect(result.entries).toBeUndefined();
+	});
 	it("refuses a where filter on a bound reference field, naming it", async () => {
 		const result = await load({ type: "posts", where: { author: "author-id" } });
 
@@ -77,34 +85,44 @@ describeEachDialect("collection filters on a reference field", (dialect) => {
 		expect(result.error?.message).toContain("author");
 	});
 
-	it("refuses a where filter on a field bound after its column was created", async () => {
-		// Migration 084 binds a pre-relations field and leaves its column in
-		// place. The query still runs, so nothing would report the mismatch —
-		// it would just answer from values the field stopped writing.
-		await createLegacyReferenceField(ctx.db, "posts", "editor", { targetCollection: "authors" });
-		await new RelationRepository(ctx.db).create({
-			slug: "post_editor",
-			parentCollection: "posts",
-			childCollection: "authors",
-			parentLabel: "Editor",
-			childLabel: "Edited posts",
-		});
-		await ctx.db
-			.updateTable("_emdash_fields")
-			.set({
-				validation: JSON.stringify({
-					relation: "post_editor",
-					relationSide: "parent",
-					targetCollection: "authors",
-				}),
-			})
-			.where("slug", "=", "editor")
-			.execute();
+	it.each(["where", "select"])(
+		"refuses %s on a field bound after its column was created",
+		async (operation) => {
+			// Migration 084 binds a pre-relations field and leaves its column in
+			// place. The query still runs, so nothing would report the mismatch —
+			// it would just answer from values the field stopped writing.
+			await createLegacyReferenceField(ctx.db, "posts", "editor", { targetCollection: "authors" });
+			await new RelationRepository(ctx.db).create({
+				slug: "post_editor",
+				parentCollection: "posts",
+				childCollection: "authors",
+				parentLabel: "Editor",
+				childLabel: "Edited posts",
+			});
+			await ctx.db
+				.updateTable("_emdash_fields")
+				.set({
+					validation: JSON.stringify({
+						relation: "post_editor",
+						relationSide: "parent",
+						targetCollection: "authors",
+					}),
+				})
+				.where("slug", "=", "editor")
+				.execute();
 
-		const result = await load({ type: "posts", where: { editor: "author-id" } });
+			await sql`INSERT INTO ec_posts(id,slug,status,locale,editor) VALUES ('old','old','published','en','obsolete')`.execute(
+				ctx.db,
+			);
+			const result = await load({
+				type: "posts",
+				locale: "en",
+				...(operation === "select" ? { select: ["editor"] } : { where: { editor: "author-id" } }),
+			});
 
-		expect(result.error?.message).toContain("editor");
-	});
+			expect(result.error?.message).toContain("editor");
+		},
+	);
 
 	it("still filters and sorts by a field that owns a column", async () => {
 		const result = await load({

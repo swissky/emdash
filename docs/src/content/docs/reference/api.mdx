@@ -57,7 +57,7 @@ if (error) {
 
 #### Options
 
-The `options` parameter accepts the following filter:
+The following example summarizes the available options. The exported `CollectionFilter` type also checks pagination and the selected fields.
 
 ```ts
 interface WhereRange {
@@ -67,7 +67,8 @@ interface WhereRange {
 	lte?: string;
 }
 
-interface CollectionFilter {
+interface CollectionOptions {
+	select?: readonly string[];
 	status?: "draft" | "published" | "archived";
 	limit?: number;
 	cursor?: string; // Keyset pagination — pass a previous `nextCursor`
@@ -79,6 +80,40 @@ interface CollectionFilter {
 ```
 
 `cursor` and `offset` are mutually exclusive. The `where` keys can name content fields, taxonomies, or `byline`; range objects are available for ordered comparisons.
+
+#### Select fields
+
+Use `select` to load the stored fields a list displays. This example loads headlines and summaries for a feed.
+
+```ts
+import { getEmDashCollection } from "emdash";
+
+const { entries, error } = await getEmDashCollection("posts", {
+  select: ["title", "excerpt"],
+  orderBy: { published_at: "desc" },
+  limit: 20,
+});
+```
+
+Inline selections infer the field names. When you declare a filter separately, pass the
+field tuple to `CollectionFilter`. The default `CollectionFilter` type describes a full list.
+
+```ts
+import type { CollectionFilter } from "emdash";
+
+const headlines: CollectionFilter<readonly ["title"]> = { select: ["title"] };
+```
+
+Use field slugs from your collection. If the database reports a missing selected column, the result has an empty
+`entries` array and an error named `MissingSelectedFieldError`. Check `error` before using the list.
+A filter that matches nothing can return early without checking the selection.
+An entry can still have a null value for a field that exists. Read relation-backed references
+with `getEmDashReferences()`.
+
+Entry metadata, bylines and taxonomy terms remain available. Pass `select: []` to get these alone.
+Omit `select` to load all fields. Selecting fewer fields can reduce the size of the database
+result. The database still reads the rows required for filtering and sorting.
+Requests for different selections use separate cache entries.
 
 #### Returns
 

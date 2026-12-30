@@ -108,6 +108,21 @@ describeEachDialect("Loader taxonomy pivot-drive", (dialectName: DialectName) =>
 
 	// --- Parity -------------------------------------------------------------
 
+	it.each(["published_at", "title"])("projects a tagged list ordered by %s", async (field) => {
+		const news = await term("category", "news");
+		const tagged = await createPost("Tagged", { locale: "en" });
+		await createPost("Other", { locale: "en" });
+		await tax.attachToEntry("post", tagged.id, news);
+		const result = await load(
+			{ category: "news" },
+			{ locale: "en", select: ["content"], orderBy: { [field]: "desc" }, limit: 1 },
+		);
+		expect(result.error).toBeUndefined();
+		expect(result.entries.map((e) => e.data.id)).toEqual([tagged.id]);
+		expect(result.entries[0].data).toHaveProperty("content");
+		expect(result.entries[0].data).not.toHaveProperty("title");
+	});
+
 	it("selective term: returns only the one tagged entry", async () => {
 		const news = await term("category", "news");
 		const hit = await createPost("Hit");

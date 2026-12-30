@@ -53,6 +53,10 @@ The result contains:
 - `nextCursor`, which is set when a limited cursor page has more entries; and
 - `hasMore`, which reports whether a limited cursor or offset page has another page.
 
+If a list only displays titles, pass `select: ["title"]` to skip large fields such as article
+bodies. The result still includes entry metadata, bylines and taxonomy terms. With generated
+types, TypeScript checks the selected fields and narrows `entry.data` to match.
+
 ## Entry identifiers
 
 Each result has two identifiers with different jobs:
