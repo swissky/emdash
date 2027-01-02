@@ -7,7 +7,7 @@
  * Image.astro), falling back to Astro's Image component when dimensions are
  * available for locally-stored media.
  */
-import { Image as AstroImage, getImage } from "astro:assets";
+import { Image as AstroImage, getImage, imageConfig } from "astro:assets";
 import type { ImageEmbed } from "../media/types.js";
 import { getMediaProvider } from "../media/provider-loader.js";
 import { buildRenderMediaUrl } from "../media/url.js";
@@ -139,7 +139,7 @@ const resolvedImages = await Promise.all(
 			});
 			if (width && height) {
 				const absoluteSrc = optimizableMediaUrl(src, mediaOrigin(Astro));
-				if (absoluteSrc && (await canOptimizeImage(getImage, { src: absoluteSrc, width, height }))) {
+				if (absoluteSrc && (await canOptimizeImage(getImage, { src: absoluteSrc, width, height }, imageConfig.service))) {
 					astroImageSrc = absoluteSrc;
 				}
 			}

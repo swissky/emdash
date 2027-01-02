@@ -9,6 +9,7 @@
  * resolves inside an Astro project, not in this precompiled package).
  */
 
+import type { AstroConfig } from "astro";
 // @ts-ignore - virtual module
 import virtualConfig from "virtual:emdash/config";
 
@@ -194,10 +195,16 @@ export async function canOptimizeImage(
 		format?: string;
 		quality?: EmbedOptions["quality"];
 	},
+	service?: AstroConfig["image"]["service"],
 ): Promise<boolean> {
 	if (!ABSOLUTE_HTTP_URL.test(opts.src)) return false;
 	try {
-		return isTransformed(await getImage(opts), opts.src);
+		// Custom services can reject individual srcset widths. Preserve the full probe for them.
+		const single =
+			service &&
+			"entrypoint" in service &&
+			service.entrypoint === "@astrojs/cloudflare/image-service-workerd";
+		return isTransformed(await getImage(single ? { ...opts, widths: [] } : opts), opts.src);
 	} catch {
 		return false;
 	}

@@ -23,7 +23,7 @@
 import type { ImageValue, MediaValue } from "../fields/types.js";
 import type { HTMLAttributes } from "astro/types";
 import type { LocalImageProps } from "astro:assets";
-import { Image as AstroImage, Picture as AstroPicture, getImage } from "astro:assets";
+import { Image as AstroImage, Picture as AstroPicture, getImage, imageConfig } from "astro:assets";
 import type { ImageTransformFormat } from "../media/image-endpoint.js";
 import type { ImageEmbed } from "../media/types.js";
 import { getMediaProvider } from "../media/provider-loader.js";
@@ -187,7 +187,7 @@ async function resolveImage(img: MediaValue): Promise<ResolvedImage> {
 						height: finalHeight,
 						...(format !== undefined ? { format } : {}),
 						...(quality !== undefined ? { quality } : {}),
-					}),
+					}, imageConfig.service),
 				),
 			);
 			if (optimizedFormats.every(Boolean)) {
